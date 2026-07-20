@@ -1,0 +1,763 @@
+import { useState, useEffect, useCallback, useMemo } from "react";
+import {
+  Search, ExternalLink, Copy, Check, Star, GitFork, Clock, X, Archive,
+  Send, CircleDot, Mail, Sparkles, Download, StickyNote, CalendarClock,
+  ChevronDown, Loader2, Flame, AlertCircle,
+} from "lucide-react";
+
+/* ------------------------------------------------------------------ */
+/*  Constants                                                          */
+/* ------------------------------------------------------------------ */
+
+const LANGS = ["Any", "JavaScript", "TypeScript", "Python", "Go", "Rust", "Java", "Ruby", "PHP", "C#", "Swift", "Kotlin", "C++"];
+const STALE_OPTIONS = [
+  { label: "6+ months", months: 6 },
+  { label: "1+ year", months: 12 },
+  { label: "2+ years", months: 24 },
+];
+const SORTS = [
+  { label: "Best leads", value: "score" },
+  { label: "Most stars", value: "stars" },
+  { label: "Longest dormant", value: "dormant" },
+];
+const STATUSES = ["new", "contacted", "replied", "follow up", "no response", "not interested", "converted"];
+const STATUS_COLOR = {
+  new: "#8B9099",
+  contacted: "#E3B341",
+  replied: "#5FA8A0",
+  "follow up": "#7FA5D6",
+  "no response": "#6B7280",
+  "not interested": "#B0525A",
+  converted: "#7BC47F",
+};
+
+const TEMPLATES = {
+  casual: {
+    label: "Casual",
+    build: (repo) => `Hey ${repo.owner.login},
+
+Came across ${repo.name} while digging through dormant ${repo.language || "code"} repos — the kind that get most of the way built and then life happens. I've got about 30 of those myself, so zero judgment, just recognition.
+
+I built a small tool called RepoFuse that scans a repo and surfaces the specific next features that would make it shippable, based on what's already in the code rather than a generic roadmap. Ran it against ${repo.name} out of curiosity and a couple things it flagged looked genuinely worth a second look.
+
+No pitch — happy to just send what it found if you're curious. Either way, nice work getting it this far.
+
+— Cole`,
+  },
+  direct: {
+    label: "Direct",
+    build: (repo) => `Hey ${repo.owner.login},
+
+${repo.name} looks about 80% done and hasn't moved in a while. That's not a criticism — I have 30+ repos in the same state, which is exactly why I built RepoFuse.
+
+It scans a repo and tells you the shortest realistic path to shipping: what's actually missing vs. what feels missing. Takes about two minutes to run against ${repo.name}.
+
+Want me to send you what it finds? Free, no signup needed to see the results.
+
+— Cole`,
+  },
+  curious: {
+    label: "Curious",
+    build: (repo) => `Hey ${repo.owner.login},
+
+Genuine question: what stopped ${repo.name}? ${repo.stargazers_count} stars means people wanted it, and the code's clearly most of the way there.
+
+I ask because I'm building RepoFuse — a tool that scans stalled repos and maps the shortest path to shipping — and stories like this repo's are exactly what I'm trying to solve for. If you ever think about picking it back up, I'd love to run it through and send you the results.
+
+— Cole`,
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/*  Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+function monthsAgoISO(months) {
+  const d = new Date();
+  d.setMonth(d.getMonth() - months);
+  return d.toISOString().split("T")[0];
+}
+
+function timeSince(dateStr) {
+  const days = Math.floor((Date.now() - new Date(dateStr)) / 86400000);
+  if (days < 30) return `${days}d`;
+  if (days < 365) return `${Math.floor(days / 30)}mo`;
+  return `${(days / 365).toFixed(1)}y`;
+}
+
+/** Lead score 0–100: sweet spot = real traction, real dormancy, real project */
+function leadScore(repo) {
+  let s = 0;
+  const stars = repo.stargazers_count;
+  // traction: peaks around 20–200 stars (proven interest, still reachable person)
+  if (stars >= 20 && stars <= 200) s += 35;
+  else if (stars >= 5) s += 20;
+  else s += 5;
+  // forks = other people invested
+  if (repo.forks_count >= 5) s += 15;
+  else if (repo.forks_count >= 1) s += 8;
+  // dormancy: 1–3 years is prime; <6mo may still be active, >5y probably dead-dead
+  const yearsDormant = (Date.now() - new Date(repo.pushed_at)) / (365 * 86400000);
+  if (yearsDormant >= 1 && yearsDormant <= 3) s += 25;
+  else if (yearsDormant >= 0.5) s += 15;
+  else s += 5;
+  // signs of a real project
+  if (repo.description) s += 10;
+  if (repo.open_issues_count > 0 && repo.open_issues_count < 50) s += 10;
+  if (repo.homepage) s += 5;
+  return Math.min(100, s);
+}
+
+function scoreColor(s) {
+  if (s >= 75) return "#7BC47F";
+  if (s >= 55) return "#E3B341";
+  return "#8B9099";
+}
+
+function csvEscape(v) {
+  const str = String(v ?? "");
+  return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+/* ------------------------------------------------------------------ */
+/*  App                                                                */
+/* ------------------------------------------------------------------ */
+
+export default function GraveyardScout() {
+  // search state
+  const [lang, setLang] = useState("Any");
+  const [minStars, setMinStars] = useState(10);
+  const [maxStars, setMaxStars] = useState(300);
+  const [staleMonths, setStaleMonths] = useState(12);
+  const [sortBy, setSortBy] = useState("score");
+  const [hideTracked, setHideTracked] = useState(true);
+  const [results, setResults] = useState([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState(null);
+
+  // drawer state
+  const [selected, setSelected] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [template, setTemplate] = useState("casual");
+  const [copied, setCopied] = useState(false);
+  const [ownerInfo, setOwnerInfo] = useState(null); // { email, bio, blog, twitter }
+  const [ownerLoading, setOwnerLoading] = useState(false);
+  const [readmeExcerpt, setReadmeExcerpt] = useState(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState(null);
+  const [notes, setNotes] = useState("");
+  const [followUp, setFollowUp] = useState("");
+
+  // tracking
+  const [records, setRecords] = useState({});
+  const [view, setView] = useState("search");
+  const [trackedFilter, setTrackedFilter] = useState("all");
+
+  /* ---------------- storage ---------------- */
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get("outreach-records-v2", false);
+        if (res?.value) setRecords(JSON.parse(res.value));
+      } catch {
+        // migrate v1 if present
+        try {
+          const old = await window.storage.get("outreach-records", false);
+          if (old?.value) setRecords(JSON.parse(old.value));
+        } catch { /* fresh start */ }
+      }
+    })();
+  }, []);
+
+  const saveRecords = useCallback(async (next) => {
+    setRecords(next);
+    try {
+      await window.storage.set("outreach-records-v2", JSON.stringify(next), false);
+    } catch (e) {
+      console.error("storage save failed", e);
+    }
+  }, []);
+
+  const recordKey = (repo) => `${repo.owner.login}/${repo.name}`;
+
+  /* ---------------- search ---------------- */
+
+  const buildQuery = () => {
+    let q = `stars:${minStars}..${maxStars} pushed:<${monthsAgoISO(staleMonths)} fork:false archived:false`;
+    if (lang !== "Any") q += ` language:${lang}`;
+    return q;
+  };
+
+  const fetchPage = async (pageNum) => {
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(buildQuery())}&sort=stars&order=desc&per_page=30&page=${pageNum}`;
+    const resp = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
+    if (!resp.ok) {
+      if (resp.status === 403) throw new Error("GitHub rate limit hit — unauthenticated search allows ~10/min. Wait a minute and retry.");
+      throw new Error(`GitHub API error (${resp.status})`);
+    }
+    const data = await resp.json();
+    return { items: data.items || [], total: data.total_count || 0 };
+  };
+
+  const runSearch = async () => {
+    setLoading(true);
+    setError(null);
+    setResults([]);
+    setPage(1);
+    try {
+      const { items, total } = await fetchPage(1);
+      setResults(items);
+      setHasMore(total > 30);
+      if (items.length === 0) setError("No matches. Widen the star range or dormancy window.");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      const next = page + 1;
+      const { items } = await fetchPage(next);
+      setResults((r) => {
+        const seen = new Set(r.map((x) => x.id));
+        return [...r, ...items.filter((x) => !seen.has(x.id))];
+      });
+      setPage(next);
+      setHasMore(items.length === 30 && next < 10);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const displayResults = useMemo(() => {
+    let list = results.map((r) => ({ ...r, _score: leadScore(r) }));
+    if (hideTracked) list = list.filter((r) => !records[recordKey(r)]);
+    if (sortBy === "score") list.sort((a, b) => b._score - a._score);
+    else if (sortBy === "stars") list.sort((a, b) => b.stargazers_count - a.stargazers_count);
+    else if (sortBy === "dormant") list.sort((a, b) => new Date(a.pushed_at) - new Date(b.pushed_at));
+    return list;
+  }, [results, sortBy, hideTracked, records]);
+
+  /* ---------------- drawer ---------------- */
+
+  const openRepo = async (repo) => {
+    const key = recordKey(repo);
+    const rec = records[key];
+    setSelected(repo);
+    setTemplate("casual");
+    setDraft(rec?.draft || TEMPLATES.casual.build(repo));
+    setNotes(rec?.notes || "");
+    setFollowUp(rec?.followUp || "");
+    setCopied(false);
+    setAiError(null);
+    setOwnerInfo(null);
+    setReadmeExcerpt(null);
+
+    // fetch owner profile + README in parallel; both are best-effort
+    setOwnerLoading(true);
+    try {
+      const [ownerRes, readmeRes] = await Promise.allSettled([
+        fetch(`https://api.github.com/users/${repo.owner.login}`, { headers: { Accept: "application/vnd.github+json" } }),
+        fetch(`https://api.github.com/repos/${repo.owner.login}/${repo.name}/readme`, { headers: { Accept: "application/vnd.github.raw+json" } }),
+      ]);
+      if (ownerRes.status === "fulfilled" && ownerRes.value.ok) {
+        const u = await ownerRes.value.json();
+        setOwnerInfo({
+          email: u.email || null,
+          bio: u.bio || null,
+          blog: u.blog || null,
+          twitter: u.twitter_username || null,
+          name: u.name || null,
+        });
+      }
+      if (readmeRes.status === "fulfilled" && readmeRes.value.ok) {
+        const text = await readmeRes.value.text();
+        setReadmeExcerpt(text.slice(0, 2500));
+      }
+    } catch { /* best-effort */ }
+    setOwnerLoading(false);
+  };
+
+  const closeDrawer = () => {
+    // autosave draft/notes/followUp if this repo is already tracked
+    if (selected) {
+      const key = recordKey(selected);
+      if (records[key]) {
+        saveRecords({
+          ...records,
+          [key]: { ...records[key], draft, notes, followUp, updatedAt: new Date().toISOString() },
+        });
+      }
+    }
+    setSelected(null);
+    setCopied(false);
+  };
+
+  const applyTemplate = (t) => {
+    setTemplate(t);
+    setDraft(TEMPLATES[t].build(selected));
+  };
+
+  const setStatus = (repo, status) => {
+    const key = recordKey(repo);
+    saveRecords({
+      ...records,
+      [key]: {
+        ...(records[key] || {}),
+        owner: repo.owner.login,
+        name: repo.name,
+        url: repo.html_url,
+        email: ownerInfo?.email || records[key]?.email || null,
+        stars: repo.stargazers_count,
+        language: repo.language,
+        draft, notes, followUp, status,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  };
+
+  const copyDraft = async () => {
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch { /* clipboard blocked */ }
+  };
+
+  const mailtoHref = () => {
+    if (!ownerInfo?.email || !selected) return null;
+    const subject = encodeURIComponent(`Quick thought on ${selected.name}`);
+    return `mailto:${ownerInfo.email}?subject=${subject}&body=${encodeURIComponent(draft)}`;
+  };
+
+  /* ---------------- AI personalize ---------------- */
+
+  const aiPersonalize = async () => {
+    if (!selected) return;
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const context = {
+        repo: selected.name,
+        owner: selected.owner.login,
+        ownerName: ownerInfo?.name || null,
+        ownerBio: ownerInfo?.bio || null,
+        description: selected.description,
+        language: selected.language,
+        stars: selected.stargazers_count,
+        forks: selected.forks_count,
+        openIssues: selected.open_issues_count,
+        lastPush: selected.pushed_at,
+        readmeExcerpt: readmeExcerpt ? readmeExcerpt.slice(0, 1800) : null,
+      };
+      const response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 1000,
+          messages: [{
+            role: "user",
+            content: `You write short, genuine outreach messages for Cole, a solo founder. His product is RepoFuse (repofuse.com): it scans a GitHub repo and surfaces the specific features/steps that would make it shippable. His hook: he personally has 30+ unfinished repos ("code graveyard"), so he empathizes rather than judges.
+
+Write ONE outreach message to this repo owner. Rules:
+- Under 130 words. Plain text only, no markdown, no subject line.
+- Reference ONE specific concrete detail from the README or description (a feature, the project's stated goal, a design choice) so it's obviously not a template. If no README detail is available, reference the description or star count naturally.
+- Warm, peer-to-peer, zero sales language. No exclamation marks. No "I hope this finds you well."
+- End with a soft, low-commitment offer: Cole will run RepoFuse against the repo and send results, free, no signup.
+- Sign off as "— Cole".
+- Respond with ONLY the message text, nothing else.
+
+Repo data:
+${JSON.stringify(context, null, 2)}`,
+          }],
+        }),
+      });
+      if (!response.ok) throw new Error(`AI request failed (${response.status})`);
+      const data = await response.json();
+      const text = (data.content || [])
+        .filter((b) => b.type === "text")
+        .map((b) => b.text)
+        .join("\n")
+        .trim();
+      if (!text) throw new Error("Empty AI response");
+      setDraft(text);
+      setTemplate("ai");
+    } catch (e) {
+      setAiError(e.message || "Personalization failed — the manual templates still work.");
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  /* ---------------- tracked view ---------------- */
+
+  const trackedList = useMemo(() => {
+    let list = Object.entries(records).sort((a, b) => new Date(b[1].updatedAt) - new Date(a[1].updatedAt));
+    if (trackedFilter !== "all") list = list.filter(([, r]) => r.status === trackedFilter);
+    return list;
+  }, [records, trackedFilter]);
+
+  const followUpsDue = useMemo(() => {
+    const today = new Date().toISOString().split("T")[0];
+    return Object.values(records).filter((r) => r.followUp && r.followUp <= today && r.status !== "converted" && r.status !== "not interested").length;
+  }, [records]);
+
+  const exportCSV = () => {
+    const rows = [["repo", "owner", "url", "email", "stars", "language", "status", "follow_up", "notes", "updated"]];
+    Object.values(records).forEach((r) => {
+      rows.push([`${r.owner}/${r.name}`, r.owner, r.url, r.email || "", r.stars || "", r.language || "", r.status, r.followUp || "", r.notes || "", r.updatedAt]);
+    });
+    const csv = rows.map((row) => row.map(csvEscape).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `graveyard-scout-outreach-${new Date().toISOString().split("T")[0]}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const removeRecord = (key) => {
+    const next = { ...records };
+    delete next[key];
+    saveRecords(next);
+  };
+
+  /* ---------------- render ---------------- */
+
+  const st = styles;
+  return (
+    <div style={st.app}>
+      <style>{`
+        * { box-sizing: border-box; }
+        ::selection { background: #E3B34155; }
+        button { font-family: inherit; cursor: pointer; }
+        input, select, textarea { font-family: inherit; }
+        button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #E3B341; outline-offset: 1px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .spin { animation: spin 1s linear infinite; }
+        @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+      `}</style>
+
+      {/* header */}
+      <header style={st.header}>
+        <div style={st.headerInner}>
+          <div style={st.brandRow}>
+            <Archive size={20} color="#E3B341" strokeWidth={1.75} />
+            <span style={st.brandName}>Graveyard Scout</span>
+            <span style={st.brandVersion}>v2</span>
+          </div>
+          <p style={st.brandSub}>Find abandoned repos worth reviving. Personalize the pitch. Track every lead.</p>
+        </div>
+        <nav style={st.tabRow}>
+          <button onClick={() => setView("search")} style={{ ...st.tabBtn, ...(view === "search" ? st.tabBtnActive : {}) }}>Search</button>
+          <button onClick={() => setView("tracked")} style={{ ...st.tabBtn, ...(view === "tracked" ? st.tabBtnActive : {}) }}>
+            Pipeline ({Object.keys(records).length})
+            {followUpsDue > 0 && <span style={st.dueBadge}>{followUpsDue} due</span>}
+          </button>
+        </nav>
+      </header>
+
+      {/* ------------ SEARCH VIEW ------------ */}
+      {view === "search" && (
+        <>
+          <section style={st.controls}>
+            <div style={st.controlGroup}>
+              <label style={st.label}>Language</label>
+              <select style={st.select} value={lang} onChange={(e) => setLang(e.target.value)}>
+                {LANGS.map((l) => <option key={l} value={l}>{l}</option>)}
+              </select>
+            </div>
+            <div style={st.controlGroup}>
+              <label style={st.label}>Stars</label>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input type="number" style={{ ...st.select, width: 68 }} value={minStars} min={0} onChange={(e) => setMinStars(Number(e.target.value))} />
+                <span style={{ color: "#4B5058" }}>–</span>
+                <input type="number" style={{ ...st.select, width: 68 }} value={maxStars} min={0} onChange={(e) => setMaxStars(Number(e.target.value))} />
+              </div>
+            </div>
+            <div style={st.controlGroup}>
+              <label style={st.label}>Dormant for</label>
+              <select style={st.select} value={staleMonths} onChange={(e) => setStaleMonths(Number(e.target.value))}>
+                {STALE_OPTIONS.map((o) => <option key={o.months} value={o.months}>{o.label}</option>)}
+              </select>
+            </div>
+            <div style={st.controlGroup}>
+              <label style={st.label}>Sort</label>
+              <select style={st.select} value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+              </select>
+            </div>
+            <button style={st.searchBtn} onClick={runSearch} disabled={loading}>
+              {loading ? <Loader2 className="spin" size={15} /> : <Search size={15} strokeWidth={2} />}
+              {loading ? "Digging…" : "Search"}
+            </button>
+            <label style={st.checkboxRow}>
+              <input type="checkbox" checked={hideTracked} onChange={(e) => setHideTracked(e.target.checked)} />
+              Hide repos already in pipeline
+            </label>
+          </section>
+
+          {error && <div style={st.errorBox}><AlertCircle size={14} /> {error}</div>}
+
+          <section style={st.grid}>
+            {displayResults.map((repo) => (
+              <button key={repo.id} style={st.card} onClick={() => openRepo(repo)}>
+                <div style={st.cardTopRow}>
+                  <span style={st.cardOwner}>{repo.owner.login}</span>
+                  <span style={st.slash}>/</span>
+                  <span style={st.cardName}>{repo.name}</span>
+                  <span style={{ ...st.scoreBadge, color: scoreColor(repo._score) }}>
+                    {repo._score >= 75 && <Flame size={11} />}{repo._score}
+                  </span>
+                </div>
+                <p style={st.cardDesc}>{repo.description ? repo.description.slice(0, 110) : "No description."}</p>
+                <div style={st.cardMetaRow}>
+                  <span style={st.metaItem}><Star size={12} /> {repo.stargazers_count}</span>
+                  <span style={st.metaItem}><GitFork size={12} /> {repo.forks_count}</span>
+                  <span style={st.metaItem}><Clock size={12} /> {timeSince(repo.pushed_at)}</span>
+                  {repo.language && <span style={st.langPill}>{repo.language}</span>}
+                </div>
+                {records[recordKey(repo)] && (
+                  <div style={{ ...st.statusPill, color: STATUS_COLOR[records[recordKey(repo)].status], borderColor: STATUS_COLOR[records[recordKey(repo)].status] }}>
+                    <CircleDot size={10} /> {records[recordKey(repo)].status}
+                  </div>
+                )}
+              </button>
+            ))}
+          </section>
+
+          {results.length > 0 && hasMore && (
+            <div style={{ textAlign: "center", paddingBottom: 32 }}>
+              <button style={st.loadMoreBtn} onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? <Loader2 className="spin" size={14} /> : <ChevronDown size={14} />}
+                {loadingMore ? "Loading…" : "Load more"}
+              </button>
+            </div>
+          )}
+
+          {!loading && results.length === 0 && !error && (
+            <div style={st.emptyState}>
+              Set your filters and search. The <strong style={{ color: scoreColor(80) }}>lead score</strong> weighs the sweet spot: 20–200 stars (proven interest, owner still reachable), 1–3 years dormant, real description, open issues. Repos scoring 75+ are your first-message candidates.
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ------------ PIPELINE VIEW ------------ */}
+      {view === "tracked" && (
+        <section style={st.trackedWrap}>
+          <div style={st.trackedToolbar}>
+            <select style={st.select} value={trackedFilter} onChange={(e) => setTrackedFilter(e.target.value)}>
+              <option value="all">All statuses</option>
+              {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+            <button style={st.exportBtn} onClick={exportCSV} disabled={trackedList.length === 0}>
+              <Download size={13} /> Export CSV
+            </button>
+          </div>
+          {trackedList.length === 0 && (
+            <div style={st.emptyState}>Nothing here yet. Open a repo from Search and set a status to start your pipeline.</div>
+          )}
+          {trackedList.map(([key, rec]) => {
+            const due = rec.followUp && rec.followUp <= new Date().toISOString().split("T")[0];
+            return (
+              <div key={key} style={{ ...st.trackedRow, ...(due ? st.trackedRowDue : {}) }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={st.trackedName}>{rec.owner}/{rec.name}</div>
+                  <div style={st.trackedDate}>
+                    {rec.email ? `📧 ${rec.email} · ` : ""}updated {new Date(rec.updatedAt).toLocaleDateString()}
+                    {rec.followUp && <span style={{ color: due ? "#E3B341" : "#6B7280" }}> · follow-up {rec.followUp}{due ? " (due)" : ""}</span>}
+                  </div>
+                  {rec.notes && <div style={st.trackedNotes}><StickyNote size={11} /> {rec.notes.slice(0, 120)}</div>}
+                </div>
+                <div style={{ ...st.statusPill, color: STATUS_COLOR[rec.status], borderColor: STATUS_COLOR[rec.status] }}>
+                  <CircleDot size={10} /> {rec.status}
+                </div>
+                <a href={rec.url} target="_blank" rel="noreferrer" style={st.trackedLink} aria-label="Open on GitHub"><ExternalLink size={14} /></a>
+                <button style={st.removeBtn} onClick={() => removeRecord(key)} aria-label="Remove"><X size={14} /></button>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {/* ------------ DRAWER ------------ */}
+      {selected && (
+        <div style={st.overlay} onClick={closeDrawer}>
+          <div style={st.drawer} onClick={(e) => e.stopPropagation()}>
+            <div style={st.drawerHeader}>
+              <div style={{ minWidth: 0 }}>
+                <div style={st.drawerTitle}>{selected.owner.login}/{selected.name}</div>
+                <a href={selected.html_url} target="_blank" rel="noreferrer" style={st.drawerLink}>
+                  view on GitHub <ExternalLink size={12} />
+                </a>
+              </div>
+              <button style={st.closeBtn} onClick={closeDrawer} aria-label="Close"><X size={18} /></button>
+            </div>
+
+            {/* owner intel */}
+            <div style={st.intelBox}>
+              {ownerLoading ? (
+                <span style={st.intelMuted}><Loader2 className="spin" size={12} /> pulling owner profile & README…</span>
+              ) : (
+                <>
+                  {ownerInfo?.email
+                    ? <span style={st.intelGood}><Mail size={12} /> {ownerInfo.email}</span>
+                    : <span style={st.intelMuted}><Mail size={12} /> no public email — use GitHub profile / Twitter{ownerInfo?.twitter ? ` (@${ownerInfo.twitter})` : ""}</span>}
+                  {ownerInfo?.bio && <span style={st.intelMuted}>“{ownerInfo.bio.slice(0, 80)}”</span>}
+                  <span style={readmeExcerpt ? st.intelGood : st.intelMuted}>
+                    {readmeExcerpt ? "README loaded — AI can personalize from it" : "no README found"}
+                  </span>
+                </>
+              )}
+            </div>
+
+            {/* template + AI row */}
+            <div style={st.templateRow}>
+              {Object.entries(TEMPLATES).map(([k, t]) => (
+                <button key={k} onClick={() => applyTemplate(k)}
+                  style={{ ...st.templateBtn, ...(template === k ? st.templateBtnActive : {}) }}>
+                  {t.label}
+                </button>
+              ))}
+              <button onClick={aiPersonalize} disabled={aiLoading}
+                style={{ ...st.aiBtn, ...(template === "ai" ? st.templateBtnActive : {}) }}>
+                {aiLoading ? <Loader2 className="spin" size={13} /> : <Sparkles size={13} />}
+                {aiLoading ? "Writing…" : "AI personalize"}
+              </button>
+            </div>
+            {aiError && <div style={st.aiErrorText}><AlertCircle size={12} /> {aiError}</div>}
+
+            <textarea style={st.textarea} value={draft} onChange={(e) => setDraft(e.target.value)} rows={11} aria-label="Draft message" />
+
+            <div style={st.drawerActions}>
+              <button style={st.copyBtn} onClick={copyDraft}>
+                {copied ? <Check size={15} /> : <Copy size={15} />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+              {mailtoHref() && (
+                <a href={mailtoHref()} style={st.emailBtn} onClick={() => setStatus(selected, "contacted")}>
+                  <Mail size={14} /> Email
+                </a>
+              )}
+              <button style={st.sentBtn} onClick={() => setStatus(selected, "contacted")}>
+                <Send size={14} /> Mark contacted
+              </button>
+            </div>
+
+            {/* notes + follow-up */}
+            <label style={st.label}>Notes</label>
+            <textarea style={{ ...st.textarea, minHeight: 56 }} value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} placeholder="Where you contacted them, what they said…" />
+
+            <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
+              <div style={st.controlGroup}>
+                <label style={st.label}><CalendarClock size={11} style={{ verticalAlign: -1 }} /> Follow-up date</label>
+                <input type="date" style={st.select} value={followUp} onChange={(e) => setFollowUp(e.target.value)} />
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flex: 1 }}>
+                {STATUSES.map((s) => (
+                  <button key={s} onClick={() => setStatus(selected, s)}
+                    style={{
+                      ...st.statusBtn,
+                      borderColor: STATUS_COLOR[s],
+                      color: records[recordKey(selected)]?.status === s ? "#0F1115" : STATUS_COLOR[s],
+                      background: records[recordKey(selected)]?.status === s ? STATUS_COLOR[s] : "transparent",
+                    }}>
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <footer style={st.footer}>
+        GitHub public API (unauthenticated, ~10 searches/min) · AI drafts via Claude · nothing sends automatically — you press send
+      </footer>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Styles                                                             */
+/* ------------------------------------------------------------------ */
+
+const mono = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+
+const styles = {
+  app: { minHeight: "100vh", background: "#0F1115", color: "#EDEEF0", fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif", display: "flex", flexDirection: "column" },
+  header: { borderBottom: "1px solid #23262E", padding: "20px 20px 0", position: "sticky", top: 0, background: "#0F1115", zIndex: 10 },
+  headerInner: { maxWidth: 980, margin: "0 auto", width: "100%" },
+  brandRow: { display: "flex", alignItems: "center", gap: 8 },
+  brandName: { fontFamily: mono, fontSize: 17, letterSpacing: "0.02em", fontWeight: 600 },
+  brandVersion: { fontFamily: mono, fontSize: 10, color: "#E3B341", border: "1px solid #3A3423", borderRadius: 8, padding: "1px 6px" },
+  brandSub: { color: "#8B9099", fontSize: 13, margin: "4px 0 14px", maxWidth: 560, lineHeight: 1.5 },
+  tabRow: { display: "flex", gap: 4, maxWidth: 980, margin: "0 auto" },
+  tabBtn: { background: "none", border: "none", borderBottom: "2px solid transparent", color: "#8B9099", fontSize: 13, padding: "8px 4px", marginRight: 20, display: "flex", alignItems: "center", gap: 6 },
+  tabBtnActive: { color: "#EDEEF0", borderBottomColor: "#E3B341" },
+  dueBadge: { fontSize: 10, background: "#E3B341", color: "#0F1115", borderRadius: 8, padding: "1px 6px", fontWeight: 700 },
+  controls: { maxWidth: 980, margin: "0 auto", width: "100%", display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", padding: "18px 20px 6px" },
+  controlGroup: { display: "flex", flexDirection: "column", gap: 6 },
+  label: { fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#8B9099", fontFamily: mono },
+  select: { background: "#1A1D23", border: "1px solid #2A2E37", borderRadius: 6, color: "#EDEEF0", padding: "8px 10px", fontSize: 13, outline: "none", colorScheme: "dark" },
+  searchBtn: { background: "#E3B341", color: "#0F1115", border: "none", borderRadius: 6, padding: "9px 16px", fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, height: 36 },
+  checkboxRow: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#8B9099", paddingBottom: 8 },
+  errorBox: { maxWidth: 980, margin: "8px auto 0", width: "100%", padding: "0 20px", color: "#E29AA0", fontSize: 13, display: "flex", alignItems: "center", gap: 6 },
+  grid: { maxWidth: 980, margin: "0 auto", width: "100%", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(270px, 1fr))", gap: 12, padding: "16px 20px 24px" },
+  card: { textAlign: "left", background: "#1A1D23", border: "1px solid #2A2E37", borderRadius: 8, padding: 14, display: "flex", flexDirection: "column", gap: 8, color: "#EDEEF0" },
+  cardTopRow: { display: "flex", alignItems: "baseline", fontSize: 13, fontFamily: mono, gap: 0 },
+  cardOwner: { color: "#8B9099", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  slash: { color: "#3A3F4A", margin: "0 2px" },
+  cardName: { color: "#E3B341", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  scoreBadge: { marginLeft: "auto", fontSize: 12, fontFamily: mono, fontWeight: 700, display: "flex", alignItems: "center", gap: 3, paddingLeft: 8 },
+  cardDesc: { fontSize: 12.5, color: "#B4B8C0", lineHeight: 1.5, minHeight: 32, margin: 0 },
+  cardMetaRow: { display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" },
+  metaItem: { display: "flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "#8B9099" },
+  langPill: { fontSize: 10.5, color: "#5FA8A0", border: "1px solid #2A3A38", borderRadius: 10, padding: "1px 8px" },
+  statusPill: { fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid", borderRadius: 10, padding: "2px 8px", width: "fit-content", textTransform: "capitalize", whiteSpace: "nowrap" },
+  loadMoreBtn: { background: "#1A1D23", border: "1px solid #2A2E37", color: "#B4B8C0", borderRadius: 6, padding: "8px 20px", fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 6 },
+  emptyState: { maxWidth: 980, margin: "24px auto", padding: "0 20px", color: "#6B7280", fontSize: 13, lineHeight: 1.7, width: "100%" },
+  trackedWrap: { maxWidth: 980, margin: "0 auto", width: "100%", padding: "16px 20px 40px", display: "flex", flexDirection: "column", gap: 8 },
+  trackedToolbar: { display: "flex", gap: 10, marginBottom: 6, alignItems: "center" },
+  exportBtn: { background: "#1A1D23", border: "1px solid #2A2E37", color: "#B4B8C0", borderRadius: 6, padding: "8px 14px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 },
+  trackedRow: { display: "flex", alignItems: "center", gap: 12, background: "#1A1D23", border: "1px solid #2A2E37", borderRadius: 8, padding: "10px 14px" },
+  trackedRowDue: { borderColor: "#5C4A1A", background: "#1D1A12" },
+  trackedName: { fontFamily: mono, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  trackedDate: { fontSize: 11, color: "#6B7280", marginTop: 2 },
+  trackedNotes: { fontSize: 11, color: "#8B9099", marginTop: 4, display: "flex", alignItems: "center", gap: 4 },
+  trackedLink: { color: "#8B9099", display: "flex" },
+  removeBtn: { background: "none", border: "none", color: "#4B5058", display: "flex", padding: 2 },
+  overlay: { position: "fixed", inset: 0, background: "rgba(6,7,9,0.65)", display: "flex", justifyContent: "flex-end", zIndex: 50 },
+  drawer: { width: "min(500px, 100%)", background: "#14161B", borderLeft: "1px solid #2A2E37", height: "100%", overflowY: "auto", padding: 20, display: "flex", flexDirection: "column", gap: 13 },
+  drawerHeader: { display: "flex", justifyContent: "space-between", alignItems: "start" },
+  drawerTitle: { fontFamily: mono, fontSize: 15, color: "#E3B341", fontWeight: 600, wordBreak: "break-all" },
+  drawerLink: { fontSize: 11.5, color: "#8B9099", display: "inline-flex", alignItems: "center", gap: 4, marginTop: 4, textDecoration: "none" },
+  closeBtn: { background: "none", border: "none", color: "#8B9099", flexShrink: 0 },
+  intelBox: { background: "#0F1115", border: "1px solid #23262E", borderRadius: 6, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 },
+  intelGood: { color: "#7BC47F", display: "flex", alignItems: "center", gap: 5 },
+  intelMuted: { color: "#6B7280", display: "flex", alignItems: "center", gap: 5 },
+  templateRow: { display: "flex", gap: 6, flexWrap: "wrap" },
+  templateBtn: { background: "transparent", border: "1px solid #2A2E37", color: "#8B9099", borderRadius: 12, fontSize: 11.5, padding: "5px 12px" },
+  templateBtnActive: { borderColor: "#E3B341", color: "#E3B341" },
+  aiBtn: { background: "transparent", border: "1px solid #4A3F6B", color: "#A98FE8", borderRadius: 12, fontSize: 11.5, padding: "5px 12px", display: "flex", alignItems: "center", gap: 5, marginLeft: "auto" },
+  aiErrorText: { color: "#E29AA0", fontSize: 11.5, display: "flex", alignItems: "center", gap: 5 },
+  textarea: { background: "#0F1115", border: "1px solid #2A2E37", borderRadius: 6, color: "#EDEEF0", fontSize: 12.5, lineHeight: 1.6, padding: 12, resize: "vertical", outline: "none", width: "100%" },
+  drawerActions: { display: "flex", gap: 8 },
+  copyBtn: { flex: 1, background: "#1A1D23", border: "1px solid #2A2E37", color: "#EDEEF0", borderRadius: 6, padding: "9px 12px", fontSize: 12.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 },
+  emailBtn: { flex: 1, background: "#1A2B29", border: "1px solid #2A4A45", color: "#5FA8A0", borderRadius: 6, padding: "9px 12px", fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, textDecoration: "none" },
+  sentBtn: { flex: 1, background: "#E3B341", border: "none", color: "#0F1115", borderRadius: 6, padding: "9px 12px", fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 },
+  statusBtn: { background: "transparent", border: "1px solid", borderRadius: 12, fontSize: 10.5, padding: "4px 9px", textTransform: "capitalize" },
+  footer: { marginTop: "auto", textAlign: "center", fontSize: 11, color: "#4B5058", padding: "16px 20px 24px" },
+};
